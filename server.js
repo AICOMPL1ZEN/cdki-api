@@ -13,7 +13,6 @@ try {
   }
 }
 
-
 const app = Fastify({
   logger: true,
   requestTimeout: 30000,
@@ -43,8 +42,6 @@ const pool = new pg.Pool({
   application_name: 'cdki-api-local',
 });
 
-// Verhindert unbehandelte Fehler bei inaktiven Pool-Verbindungen.
-// Keine Zugangsdaten oder vollständigen Fehlerobjekte protokollieren.
 pool.on('error', () => {
   app.log.error('Hintergrundfehler einer PostgreSQL-Verbindung');
 });
@@ -52,6 +49,210 @@ pool.on('error', () => {
 app.addHook('onClose', async () => {
   await pool.end();
 });
+
+// CORS für www.chancen-der-ki.de und lokale Entwicklung
+const ALLOWED_ORIGINS = new Set([
+  'https://www.chancen-der-ki.de',
+  'https://chancen-der-ki.de',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+]);
+
+app.addHook('onRequest', async (request, reply) => {
+  const origin = request.headers.origin;
+  if (origin && ALLOWED_ORIGINS.has(origin)) {
+    reply.header('Access-Control-Allow-Origin', origin);
+    reply.header('Vary', 'Origin');
+  } else {
+    reply.header('Access-Control-Allow-Origin', 'https://www.chancen-der-ki.de');
+  }
+  reply.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  reply.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+  if (request.method === 'OPTIONS') {
+    return reply.code(204).send();
+  }
+});
+
+// Einfacher In-Memory-Cache (10 Minuten TTL), um API-Quotas zu schonen
+const memoryCache = new Map();
+const CACHE_TTL_MS = 10 * 60 * 1000;
+
+function getCached(key) {
+  const entry = memoryCache.get(key);
+  if (entry && Date.now() - entry.timestamp < CACHE_TTL_MS) {
+    return entry.data;
+  }
+  return null;
+}
+
+function setCached(key, data) {
+  memoryCache.set(key, { timestamp: Date.now(), data });
+}
+
+// Hilfsfunktion: ISO-8601-Dauer (PT1H2M3S) in Sekunden & lesbares Format umwandeln
+function parseIsoDuration(iso) {
+  const match = String(iso || '').match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
+  if (!match) return { seconds: 0, formatted: '' };
+  const hours = Number(match[1] || 0);
+  const minutes = Number(match[2] || 0);
+  const seconds = Number(match[3] || 0);
+  const totalSeconds = hours * 3600 + minutes * 60 + seconds;
+  const pad = (n) => String(n).padStart(2, '0');
+  const formatted = hours > 0
+    ? `${hours}:${pad(minutes)}:${pad(seconds)}`
+    : `${minutes}:${pad(seconds)}`;
+  return { seconds: totalSeconds, formatted };
+}
+
+// Hilfsfunktion: Kanal-ID automatisch über @handle ermitteln, falls nicht als ENV gesetzt
+let resolvedChannelId = process.env.YOUTUBE_CHANNEL_ID || '';
+
+async function resolveYoutubeChannelId() {
+  if (resolvedChannelId) return resolvedChannelId;
+  const handle = process.env.YOUTUBE_HANDLE || '@chancenderki';
+  const apiKey = process.env.YOUTUBE_API_KEY;
+
+  if (apiKey) {
+    const cleanHandle = handle.startsWith('@') ? handle : `@${handle}`;
+    const url = `https://www.googleapis.com/youtube/v3/channels?part=id&forHandle=${encodeURIComponent(cleanHandle)}&key=${apiKey}`;
+    const res = await fetch(url);
+    if (res.ok) {
+      const json = await res.json();
+      const id = json?.items?.[0]?.id;
+      if (id) {
+        resolvedChannelId = id;
+        return id;
+      }
+    }
+  }
+
+  // Fallback: Aus der öffentlichen Kanalseite auslesen
+  const pageRes = await fetch(`https://www.youtube.com/${handle}`, {
+    headers: { 'Accept-Language': 'de-DE,de;q=0.9' },
+  });
+  if (pageRes.ok) {
+    const html = await pageRes.text();
+    const match = html.match(/"externalId":"(UC[a-zA-Z0-9_-]{22})"/);
+    if (match?.[1]) {
+      resolvedChannelId = match[1];
+      return resolvedChannelId;
+    }
+  }
+  return '';
+}
+
+// YouTube-Daten abrufen (nutzt YouTube Data API v3, falls YOUTUBE_API_KEY vorhanden, sonst RSS-Feed)
+async function fetchYoutubeCatalog() {
+  const cached = getCached('youtube_catalog');
+  if (cached) return cached;
+
+  const apiKey = process.env.YOUTUBE_API_KEY;
+  const channelId = await resolveYoutubeChannelId();
+
+  if (!channelId) {
+    return { videos: [], shorts: [] };
+  }
+
+  // Weg 1: Offizielle YouTube Data API v3 (mit Dauer, Views & Shorts-Trennung)
+  if (apiKey) {
+    const uploadsPlaylistId = `UU${channelId.slice(2)}`;
+    const plUrl = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&maxResults=30&playlistId=${uploadsPlaylistId}&key=${apiKey}`;
+    const plRes = await fetch(plUrl);
+
+    if (plRes.ok) {
+      const plJson = await plRes.json();
+      const videoIds = (plJson.items || [])
+        .map((item) => item?.contentDetails?.videoId)
+        .filter(Boolean);
+
+      if (videoIds.length > 0) {
+        const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${videoIds.join(',')}&key=${apiKey}`;
+        const detailsRes = await fetch(detailsUrl);
+        if (detailsRes.ok) {
+          const detailsJson = await detailsRes.json();
+          const videos = [];
+          const shorts = [];
+
+          for (const v of detailsJson.items || []) {
+            const { seconds, formatted } = parseIsoDuration(v.contentDetails?.duration);
+            const title = v.snippet?.title || '';
+            const description = v.snippet?.description || '';
+            const isShort = (seconds > 0 && seconds <= 180 && /#shorts/i.test(`${title} ${description}`)) || (seconds > 0 && seconds <= 65);
+
+            const item = {
+              id: v.id,
+              videoId: v.id,
+              title,
+              description,
+              publishedAt: v.snippet?.publishedAt || '',
+              duration: formatted,
+              views: v.statistics?.viewCount || '0',
+              thumbnail:
+                v.snippet?.thumbnails?.maxres?.url ||
+                v.snippet?.thumbnails?.high?.url ||
+                v.snippet?.thumbnails?.medium?.url ||
+                `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
+            };
+
+            if (isShort) {
+              shorts.push(item);
+            } else {
+              videos.push(item);
+            }
+          }
+
+          const result = { videos, shorts };
+          setCached('youtube_catalog', result);
+          return result;
+        }
+      }
+    }
+  }
+
+  // Weg 2: Öffentlicher YouTube-RSS-Feed (funktioniert sofort ohne API-Key)
+  const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
+  const rssRes = await fetch(rssUrl);
+  if (!rssRes.ok) {
+    return { videos: [], shorts: [] };
+  }
+
+  const xml = await rssRes.text();
+  const entries = [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map((m) => m[1]);
+  const videos = [];
+  const shorts = [];
+
+  for (const entry of entries) {
+    const videoId = entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1] || '';
+    const title = entry.match(/<title>([^<]+)<\/title>/)?.[1] || '';
+    const publishedAt = entry.match(/<published>([^<]+)<\/published>/)?.[1] || '';
+    const description = entry.match(/<media:description>([\s\S]*?)<\/media:description>/)?.[1] || '';
+    const views = entry.match(/views="(\d+)"/)?.[1] || '';
+
+    if (!videoId) continue;
+
+    const item = {
+      id: videoId,
+      videoId,
+      title,
+      description,
+      publishedAt,
+      duration: '',
+      views,
+      thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+    };
+
+    if (/#shorts/i.test(`${title} ${description}`)) {
+      shorts.push(item);
+    } else {
+      videos.push(item);
+    }
+  }
+
+  const result = { videos, shorts };
+  setCached('youtube_catalog', result);
+  return result;
+}
 
 app.get('/health/live', async () => {
   return {
@@ -71,7 +272,7 @@ app.get('/health/ready', async (request, reply) => {
       service: 'cdki-api',
       database: 'connected',
     };
-    } catch (error) {
+  } catch (error) {
     request.log.warn(
       { dbErrorCode: error.code ?? 'UNKNOWN' },
       'Datenbankprüfung fehlgeschlagen'
@@ -83,6 +284,73 @@ app.get('/health/ready', async (request, reply) => {
       database: 'unavailable',
     });
   }
+});
+
+// YouTube-Endpunkte
+app.get('/api/youtube/videos', async (request) => {
+  try {
+    const catalog = await fetchYoutubeCatalog();
+    return { items: catalog.videos };
+  } catch (error) {
+    request.log.warn({ err: error.message }, 'YouTube-Videos konnten nicht geladen werden');
+    return { items: [] };
+  }
+});
+
+app.get('/api/youtube/shorts', async (request) => {
+  try {
+    const catalog = await fetchYoutubeCatalog();
+    return { items: catalog.shorts };
+  } catch (error) {
+    request.log.warn({ err: error.message }, 'YouTube-Shorts konnten nicht geladen werden');
+    return { items: [] };
+  }
+});
+
+// Bluesky-Endpunkt (öffentliche API, kein Key nötig)
+app.get('/api/social/bluesky', async (request) => {
+  try {
+    const cached = getCached('bluesky_feed');
+    if (cached) return { items: cached };
+
+    const actor = process.env.BLUESKY_HANDLE || 'chancenderki.bsky.social';
+    const url = `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(actor)}&limit=8&filter=posts_no_replies`;
+    const res = await fetch(url);
+    if (!res.ok) return { items: [] };
+
+    const json = await res.json();
+    const items = (json.feed || []).map((entry) => {
+      const post = entry.post || {};
+      const record = post.record || {};
+      const uriParts = String(post.uri || '').split('/');
+      const rkey = uriParts[uriParts.length - 1] || '';
+      const handle = post.author?.handle || actor;
+      return {
+        id: post.cid || post.uri,
+        text: record.text || '',
+        createdAt: record.createdAt || post.indexedAt || '',
+        likes: post.likeCount || 0,
+        reposts: post.repostCount || 0,
+        replies: post.replyCount || 0,
+        url: rkey ? `https://bsky.app/profile/${handle}/post/${rkey}` : `https://bsky.app/profile/${handle}`,
+      };
+    });
+
+    setCached('bluesky_feed', items);
+    return { items };
+  } catch (error) {
+    request.log.warn({ err: error.message }, 'Bluesky-Feed konnte nicht geladen werden');
+    return { items: [] };
+  }
+});
+
+// Instagram- und Events-Endpunkte (saubere JSON-Antwort statt HTML-Fallback)
+app.get('/api/social/instagram', async () => {
+  return { items: [] };
+});
+
+app.get('/api/events', async () => {
+  return { items: [] };
 });
 
 let stopping = false;
@@ -112,7 +380,7 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 try {
-   await app.listen({
+  await app.listen({
     host: process.env.HOST || '127.0.0.1',
     port: 3001,
   });
