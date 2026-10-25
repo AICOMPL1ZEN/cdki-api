@@ -340,47 +340,6 @@ app.get('/api/youtube/shorts', async (request, reply) => {
   }
 });
 
-
-
-
-app.get('/api/youtube/thumbnail/:id', async (request, reply) => {
-  const { id } = request.params;
-  if (!id || !/^[A-Za-z0-9_-]{6,20}$/.test(id)) {
-    return reply.code(400).send({ error: 'Ungültige Video-ID' });
-  }
-  const thumbUrl = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
-  const res = await fetch(thumbUrl);
-  if (!res.ok) {
-    return reply.code(404).send({ error: 'Thumbnail nicht gefunden' });
-  }
-  const buffer = Buffer.from(await res.arrayBuffer());
-  reply
-    .header('Content-Type', 'image/jpeg')
-    .header('Cache-Control', 'public, max-age=86400')
-    .send(buffer);
-});
-
-// YouTube-Endpunkte
-app.get('/api/youtube/videos', async (request) => {
-  try {
-    const catalog = await fetchYoutubeCatalog();
-    return { items: catalog.videos };
-  } catch (error) {
-    request.log.warn({ err: error.message }, 'YouTube-Videos konnten nicht geladen werden');
-    return { items: [] };
-  }
-});
-
-app.get('/api/youtube/shorts', async (request) => {
-  try {
-    const catalog = await fetchYoutubeCatalog();
-    return { items: catalog.shorts };
-  } catch (error) {
-    request.log.warn({ err: error.message }, 'YouTube-Shorts konnten nicht geladen werden');
-    return { items: [] };
-  }
-});
-
 // Bluesky-Endpunkt (öffentliche API, kein Key nötig)
 app.get('/api/social/bluesky', async (request) => {
   try {
