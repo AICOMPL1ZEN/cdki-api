@@ -105,21 +105,39 @@ function parseIsoDuration(iso) {
   return { seconds: totalSeconds, formatted };
 }
 
-// Hilfsfunktion: Kanal-ID automatisch über @handle ermitteln, falls nicht als ENV gesetzt
+// Kanal-ID automatisch über @handle ermitteln, falls nicht als ENV gesetzt
 let resolvedChannelId = process.env.YOUTUBE_CHANNEL_ID || '';
 
+// Letzter erfolgreicher Abruf (Fallback bei Fehlern, nie RSS)
 let lastGoodYoutubeCatalog = null;
 
-async function fetchUploadVideoIds(uploadsPlaylistId, apiKey, maxItems = 300) {
+const YT_API = 'https://www.googleapis.com/youtube/v3';
+
+// Einheitlicher Abruf. Die URL (enthält den Key) wird nie geloggt.
+async function ytFetchJson(url) {
+  const res = await fetch(url);
+  if (!res.ok) {
+    let reason = '';
+    try {
+      const body = await res.json();
+      reason = body?.error?.errors?.[0]?.reason || body?.error?.message || '';
+    } catch {
+      // Antwort ohne JSON-Body
+    }
+    throw new Error(`YouTube API HTTP ${res.status} ${reason}`.trim());
+  }
+  return res.json();
+}
+
+async function fetchPlaylistVideoIds(playlistId, apiKey, maxItems = 500) {
   const ids = [];
   let pageToken = '';
   while (ids.length < maxItems) {
     const url =
-      `https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&maxResults=50&playlistId=${uploadsPlaylistId}&key=${apiKey}` +
-      (pageToken ? `&pageToken=${pageToken}` : '');
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`playlistItems HTTP ${res.status}`);
-    const json = await res.json();
+      `${YT_API}/playlistItems?part=contentDetails&maxResults=50` +
+      `&playlistId=${encodeURIComponent(playlistId)}&key=${apiKey}` +
+      (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
+    const json = await ytFetchJson(url);
     for (const item of json.items || []) {
       const id = item?.contentDetails?.videoId;
       if (id) ids.push(id);
@@ -130,30 +148,24 @@ async function fetchUploadVideoIds(uploadsPlaylistId, apiKey, maxItems = 300) {
   return ids;
 }
 
-
-
-
 async function resolveYoutubeChannelId() {
   if (resolvedChannelId) return resolvedChannelId;
   const handle = process.env.YOUTUBE_HANDLE || '@chancenderki';
+  const cleanHandle = handle.startsWith('@') ? handle : `@${handle}`;
   const apiKey = process.env.YOUTUBE_API_KEY;
 
   if (apiKey) {
-    const cleanHandle = handle.startsWith('@') ? handle : `@${handle}`;
-    const url = `https://www.googleapis.com/youtube/v3/channels?part=id&forHandle=${encodeURIComponent(cleanHandle)}&key=${apiKey}`;
-    const res = await fetch(url);
-    if (res.ok) {
-      const json = await res.json();
-      const id = json?.items?.[0]?.id;
-      if (id) {
-        resolvedChannelId = id;
-        return id;
-      }
+    const url = `${YT_API}/channels?part=id&forHandle=${encodeURIComponent(cleanHandle)}&key=${apiKey}`;
+    const json = await ytFetchJson(url);
+    const id = json?.items?.[0]?.id;
+    if (id) {
+      resolvedChannelId = id;
+      return id;
     }
   }
 
-  // Fallback: Aus der öffentlichen Kanalseite auslesen
-  const pageRes = await fetch(`https://www.youtube.com/${handle}`, {
+  // Fallback nur für die Kanal-ID: öffentliche Kanalseite auslesen
+  const pageRes = await fetch(`https://www.youtube.com/${cleanHandle}`, {
     headers: { 'Accept-Language': 'de-DE,de;q=0.9' },
   });
   if (pageRes.ok) {
@@ -167,121 +179,83 @@ async function resolveYoutubeChannelId() {
   return '';
 }
 
-// YouTube-Daten abrufen (nutzt YouTube Data API v3, falls YOUTUBE_API_KEY vorhanden, sonst RSS-Feed)
+// YouTube-Katalog ausschließlich über die Data API v3.
+// Shorts = Playlist UUSH<Kanal> (entspricht /@CHANCENDERKI/shorts).
+// Talks  = alle Uploads (UU<Kanal>) abzüglich der Shorts.
 async function fetchYoutubeCatalog() {
   const cached = getCached('youtube_catalog');
   if (cached) return cached;
 
-  const apiKey = process.env.YOUTUBE_API_KEY;
-  const channelId = await resolveYoutubeChannelId();
+  try {
+    const apiKey = process.env.YOUTUBE_API_KEY;
+    if (!apiKey) throw new Error('YOUTUBE_API_KEY fehlt in der Umgebung');
 
-  if (!channelId) {
-    return { videos: [], shorts: [] };
-  }
+    const channelId = await resolveYoutubeChannelId();
+    if (!channelId) throw new Error('Kanal-ID nicht ermittelbar');
 
-  // Weg 1: Offizielle YouTube Data API v3 (mit Dauer, Views & Shorts-Trennung)
-  if (apiKey) {
-    try {
-      const uploadsPlaylistId = `UU${channelId.slice(2)}`;
-      const videoIds = await fetchUploadVideoIds(uploadsPlaylistId, apiKey);
-
-      const videos = [];
-      const shorts = [];
-
-      for (let i = 0; i < videoIds.length; i += 50) {
-        const chunk = videoIds.slice(i, i + 50);
-        const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${chunk.join(',')}&key=${apiKey}`;
-        const detailsRes = await fetch(detailsUrl);
-        if (!detailsRes.ok) throw new Error(`videos HTTP ${detailsRes.status}`);
-        const detailsJson = await detailsRes.json();
-
-        for (const v of detailsJson.items || []) {
-          const { seconds, formatted } = parseIsoDuration(v.contentDetails?.duration);
-          const title = v.snippet?.title || '';
-          const description = v.snippet?.description || '';
-          const isShort =
-            (seconds > 0 && seconds <= 180 && /#shorts/i.test(`${title} ${description}`)) ||
-            (seconds > 0 && seconds <= 65);
-
-          const item = {
-            id: v.id,
-            videoId: v.id,
-            title,
-            description,
-            publishedAt: v.snippet?.publishedAt || '',
-            duration: formatted,
-            views: v.statistics?.viewCount || '0',
-            thumbnail:
-              v.snippet?.thumbnails?.maxres?.url ||
-              v.snippet?.thumbnails?.high?.url ||
-              v.snippet?.thumbnails?.medium?.url ||
-              `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
-          };
-
-          if (isShort) shorts.push(item);
-          else videos.push(item);
-        }
-      }
-
-      const byNewest = (a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt));
-      videos.sort(byNewest);
-      shorts.sort(byNewest);
-
-      if (videos.length > 0 || shorts.length > 0) {
-        const result = { videos, shorts };
-        lastGoodYoutubeCatalog = result;
-        setCached('youtube_catalog', result);
-        return result;
-      }
-    } catch (err) {
-      console.error('YouTube API Fehler:', err.message);
-      if (lastGoodYoutubeCatalog) return lastGoodYoutubeCatalog;
+    const suffix = channelId.slice(2);
+    const [allIds, shortIds] = await Promise.all([
+      fetchPlaylistVideoIds(`UU${suffix}`, apiKey),
+      fetchPlaylistVideoIds(`UUSH${suffix}`, apiKey),
+    ]);
+    if (allIds.length === 0 && shortIds.length === 0) {
+      throw new Error('YouTube lieferte keine Videos');
     }
-  }
 
+    const shortSet = new Set(shortIds);
+    const ids = [...new Set([...allIds, ...shortIds])];
 
-  // Weg 2: Öffentlicher YouTube-RSS-Feed (funktioniert sofort ohne API-Key)
-  const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
-  const rssRes = await fetch(rssUrl);
-  if (!rssRes.ok) {
-    return { videos: [], shorts: [] };
-  }
+    const videos = [];
+    const shorts = [];
 
-  const xml = await rssRes.text();
-  const entries = [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map((m) => m[1]);
-  const videos = [];
-  const shorts = [];
+    for (let i = 0; i < ids.length; i += 50) {
+      const chunk = ids.slice(i, i + 50);
+      const json = await ytFetchJson(
+        `${YT_API}/videos?part=snippet,contentDetails,statistics&id=${chunk.join(',')}&key=${apiKey}`
+      );
 
-  for (const entry of entries) {
-    const videoId = entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1] || '';
-    const title = entry.match(/<title>([^<]+)<\/title>/)?.[1] || '';
-    const publishedAt = entry.match(/<published>([^<]+)<\/published>/)?.[1] || '';
-    const description = entry.match(/<media:description>([\s\S]*?)<\/media:description>/)?.[1] || '';
-    const views = entry.match(/views="(\d+)"/)?.[1] || '';
+      for (const v of json.items || []) {
+        const { formatted } = parseIsoDuration(v.contentDetails?.duration);
+        const item = {
+          id: v.id,
+          videoId: v.id,
+          title: v.snippet?.title || '',
+          description: v.snippet?.description || '',
+          publishedAt: v.snippet?.publishedAt || '',
+          duration: formatted,
+          views: v.statistics?.viewCount || '0',
+          thumbnail:
+            v.snippet?.thumbnails?.maxres?.url ||
+            v.snippet?.thumbnails?.high?.url ||
+            v.snippet?.thumbnails?.medium?.url ||
+            `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
+        };
+        if (shortSet.has(v.id)) shorts.push(item);
+        else videos.push(item);
+      }
+    }
 
-    if (!videoId) continue;
+    const byNewest = (a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt));
+    videos.sort(byNewest);
+    shorts.sort(byNewest);
 
-    const item = {
-      id: videoId,
-      videoId,
-      title,
-      description,
-      publishedAt,
-      duration: '',
-      views,
-      thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+    const result = {
+      source: 'youtube-data-api',
+      fetchedAt: new Date().toISOString(),
+      stale: false,
+      videos,
+      shorts,
     };
-
-    if (/#shorts/i.test(`${title} ${description}`)) {
-      shorts.push(item);
-    } else {
-      videos.push(item);
+    lastGoodYoutubeCatalog = result;
+    setCached('youtube_catalog', result);
+    return result;
+  } catch (err) {
+    console.error('YouTube API Fehler:', err.message);
+    if (lastGoodYoutubeCatalog) {
+      return { ...lastGoodYoutubeCatalog, stale: true, lastError: err.message };
     }
+    throw err;
   }
-
-  const result = { videos, shorts };
-  setCached('youtube_catalog', result);
-  return result;
 }
 
 app.get('/health/live', async () => {
@@ -315,6 +289,57 @@ app.get('/health/ready', async (request, reply) => {
     });
   }
 });
+
+app.get('/api/youtube/thumbnail/:id', async (request, reply) => {
+  const { id } = request.params;
+  if (!id || !/^[A-Za-z0-9_-]{6,20}$/.test(id)) {
+    return reply.code(400).send({ error: 'Ungültige Video-ID' });
+  }
+  const thumbUrl = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+  const res = await fetch(thumbUrl);
+  if (!res.ok) {
+    return reply.code(404).send({ error: 'Thumbnail nicht gefunden' });
+  }
+  const buffer = Buffer.from(await res.arrayBuffer());
+  reply
+    .header('Content-Type', 'image/jpeg')
+    .header('Cache-Control', 'public, max-age=86400')
+    .send(buffer);
+});
+
+// YouTube-Endpunkte
+app.get('/api/youtube/videos', async (request, reply) => {
+  try {
+    const catalog = await fetchYoutubeCatalog();
+    return {
+      source: catalog.source,
+      fetchedAt: catalog.fetchedAt,
+      stale: catalog.stale,
+      count: catalog.videos.length,
+      items: catalog.videos,
+    };
+  } catch (error) {
+    request.log.error({ err: error.message }, 'YouTube-Videos konnten nicht geladen werden');
+    return reply.code(503).send({ error: error.message, items: [] });
+  }
+});
+
+app.get('/api/youtube/shorts', async (request, reply) => {
+  try {
+    const catalog = await fetchYoutubeCatalog();
+    return {
+      source: catalog.source,
+      fetchedAt: catalog.fetchedAt,
+      stale: catalog.stale,
+      count: catalog.shorts.length,
+      items: catalog.shorts,
+    };
+  } catch (error) {
+    request.log.error({ err: error.message }, 'YouTube-Shorts konnten nicht geladen werden');
+    return reply.code(503).send({ error: error.message, items: [] });
+  }
+});
+
 
 
 
