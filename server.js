@@ -108,6 +108,31 @@ function parseIsoDuration(iso) {
 // Hilfsfunktion: Kanal-ID automatisch über @handle ermitteln, falls nicht als ENV gesetzt
 let resolvedChannelId = process.env.YOUTUBE_CHANNEL_ID || '';
 
+let lastGoodYoutubeCatalog = null;
+
+async function fetchUploadVideoIds(uploadsPlaylistId, apiKey, maxItems = 300) {
+  const ids = [];
+  let pageToken = '';
+  while (ids.length < maxItems) {
+    const url =
+      `https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&maxResults=50&playlistId=${uploadsPlaylistId}&key=${apiKey}` +
+      (pageToken ? `&pageToken=${pageToken}` : '');
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`playlistItems HTTP ${res.status}`);
+    const json = await res.json();
+    for (const item of json.items || []) {
+      const id = item?.contentDetails?.videoId;
+      if (id) ids.push(id);
+    }
+    pageToken = json.nextPageToken;
+    if (!pageToken) break;
+  }
+  return ids;
+}
+
+
+
+
 async function resolveYoutubeChannelId() {
   if (resolvedChannelId) return resolvedChannelId;
   const handle = process.env.YOUTUBE_HANDLE || '@chancenderki';
@@ -156,59 +181,64 @@ async function fetchYoutubeCatalog() {
 
   // Weg 1: Offizielle YouTube Data API v3 (mit Dauer, Views & Shorts-Trennung)
   if (apiKey) {
-    const uploadsPlaylistId = `UU${channelId.slice(2)}`;
-    const plUrl = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&maxResults=30&playlistId=${uploadsPlaylistId}&key=${apiKey}`;
-    const plRes = await fetch(plUrl);
+    try {
+      const uploadsPlaylistId = `UU${channelId.slice(2)}`;
+      const videoIds = await fetchUploadVideoIds(uploadsPlaylistId, apiKey);
 
-    if (plRes.ok) {
-      const plJson = await plRes.json();
-      const videoIds = (plJson.items || [])
-        .map((item) => item?.contentDetails?.videoId)
-        .filter(Boolean);
+      const videos = [];
+      const shorts = [];
 
-      if (videoIds.length > 0) {
-        const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${videoIds.join(',')}&key=${apiKey}`;
+      for (let i = 0; i < videoIds.length; i += 50) {
+        const chunk = videoIds.slice(i, i + 50);
+        const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${chunk.join(',')}&key=${apiKey}`;
         const detailsRes = await fetch(detailsUrl);
-        if (detailsRes.ok) {
-          const detailsJson = await detailsRes.json();
-          const videos = [];
-          const shorts = [];
+        if (!detailsRes.ok) throw new Error(`videos HTTP ${detailsRes.status}`);
+        const detailsJson = await detailsRes.json();
 
-          for (const v of detailsJson.items || []) {
-            const { seconds, formatted } = parseIsoDuration(v.contentDetails?.duration);
-            const title = v.snippet?.title || '';
-            const description = v.snippet?.description || '';
-            const isShort = (seconds > 0 && seconds <= 180 && /#shorts/i.test(`${title} ${description}`)) || (seconds > 0 && seconds <= 65);
+        for (const v of detailsJson.items || []) {
+          const { seconds, formatted } = parseIsoDuration(v.contentDetails?.duration);
+          const title = v.snippet?.title || '';
+          const description = v.snippet?.description || '';
+          const isShort =
+            (seconds > 0 && seconds <= 180 && /#shorts/i.test(`${title} ${description}`)) ||
+            (seconds > 0 && seconds <= 65);
 
-            const item = {
-              id: v.id,
-              videoId: v.id,
-              title,
-              description,
-              publishedAt: v.snippet?.publishedAt || '',
-              duration: formatted,
-              views: v.statistics?.viewCount || '0',
-              thumbnail:
-                v.snippet?.thumbnails?.maxres?.url ||
-                v.snippet?.thumbnails?.high?.url ||
-                v.snippet?.thumbnails?.medium?.url ||
-                `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
-            };
+          const item = {
+            id: v.id,
+            videoId: v.id,
+            title,
+            description,
+            publishedAt: v.snippet?.publishedAt || '',
+            duration: formatted,
+            views: v.statistics?.viewCount || '0',
+            thumbnail:
+              v.snippet?.thumbnails?.maxres?.url ||
+              v.snippet?.thumbnails?.high?.url ||
+              v.snippet?.thumbnails?.medium?.url ||
+              `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
+          };
 
-            if (isShort) {
-              shorts.push(item);
-            } else {
-              videos.push(item);
-            }
-          }
-
-          const result = { videos, shorts };
-          setCached('youtube_catalog', result);
-          return result;
+          if (isShort) shorts.push(item);
+          else videos.push(item);
         }
       }
+
+      const byNewest = (a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt));
+      videos.sort(byNewest);
+      shorts.sort(byNewest);
+
+      if (videos.length > 0 || shorts.length > 0) {
+        const result = { videos, shorts };
+        lastGoodYoutubeCatalog = result;
+        setCached('youtube_catalog', result);
+        return result;
+      }
+    } catch (err) {
+      console.error('YouTube API Fehler:', err.message);
+      if (lastGoodYoutubeCatalog) return lastGoodYoutubeCatalog;
     }
   }
+
 
   // Weg 2: Öffentlicher YouTube-RSS-Feed (funktioniert sofort ohne API-Key)
   const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
