@@ -78,9 +78,9 @@ app.addHook('onRequest', async (request, reply) => {
 const memoryCache = new Map();
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
-function getCached(key) {
+function getCached(key, customTtlMs = CACHE_TTL_MS) {
   const entry = memoryCache.get(key);
-  if (entry && Date.now() - entry.timestamp < CACHE_TTL_MS) {
+  if (entry && Date.now() - entry.timestamp < customTtlMs) {
     return entry.data;
   }
   return null;
@@ -258,6 +258,215 @@ async function fetchYoutubeCatalog() {
   }
 }
 
+// ============================================================================
+// Spreadshop Integration (Shop-ID 1575254 / chancen-der-ki.myspreadshop.de)
+// ============================================================================
+const SPREADSHOP_ID = process.env.SPREADSHOP_ID || '1575254';
+const SPREADSHOP_BASE_URL = 'https://chancen-der-ki.myspreadshop.de';
+const SHOP_CACHE_TTL_MS = 60 * 60 * 1000; // 1 Stunde Cache
+let lastGoodShopCatalog = null;
+
+function formatEuroPrice(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  return new Intl.NumberFormat('de-DE', {
+    style: 'currency',
+    currency: 'EUR',
+  }).format(num);
+}
+
+function buildProxiedShopImageUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  let clean = rawUrl.trim();
+  if (clean.startsWith('//')) clean = `https:${clean}`;
+  // Höhere Auflösung anfordern, falls Spreadshirt Standard-Größe liefert
+  if (clean.includes('image.spreadshirtmedia.net') && !clean.includes('width=')) {
+    clean += (clean.includes('?') ? '&' : '?') + 'width=600&height=600';
+  }
+  return `/api/shop/image?url=${encodeURIComponent(clean)}`;
+}
+
+async function fetchSpreadshopCatalog() {
+  const cached = getCached('spreadshop_catalog', SHOP_CACHE_TTL_MS);
+  if (cached) return cached;
+
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (compatible; CDKI-ShopFetcher/1.0; +https://www.chancen-der-ki.de)',
+    'Accept': 'application/json, text/html;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'de-DE,de;q=0.9',
+  };
+
+  try {
+    let items = [];
+
+    // 1. Versuch: Öffentlicher Spreadshirt v1 Sellables/Articles REST-Endpunkt (EU)
+    const apiUrls = [
+      `https://api.spreadshirt.net/api/v1/shops/${SPREADSHOP_ID}/sellables?mediaType=json&fullData=true&limit=100&locale=de_DE`,
+      `https://api.spreadshirt.net/api/v1/shops/${SPREADSHOP_ID}/articles?mediaType=json&fullData=true&limit=100&locale=de_DE`,
+    ];
+
+    for (const apiUrl of apiUrls) {
+      if (items.length > 0) break;
+      try {
+        const res = await fetch(apiUrl, { headers });
+        if (!res.ok) continue;
+        const data = await res.json();
+
+        const rawList = data?.sellables || data?.articles || [];
+        if (Array.isArray(rawList) && rawList.length > 0) {
+          items = rawList.map((entry) => {
+            const id = String(entry.sellableId || entry.id || '');
+            const name = entry.name || entry.productType?.name || 'CHANCEN DER KI Merch';
+            const description = entry.description || '';
+            const priceVal =
+              entry.price?.vatIncluded ??
+              entry.price?.amount ??
+              entry.price ??
+              null;
+            const rawImg =
+              entry.previewImage?.url ||
+              entry.resources?.[0]?.href ||
+              entry.defaultValues?.previewImage?.url ||
+              '';
+            const appearanceId = entry.defaultAppearanceId || entry.appearance?.id || '';
+            const productUrl = id
+              ? `${SPREADSHOP_BASE_URL}/-A${id}${appearanceId ? `?appearance=${appearanceId}` : ''}`
+              : SPREADSHOP_BASE_URL;
+
+            return {
+              id,
+              title: name,
+              description,
+              price: formatEuroPrice(priceVal),
+              priceRaw: priceVal ? Number(priceVal) : null,
+              imageUrl: buildProxiedShopImageUrl(rawImg),
+              productUrl,
+            };
+          }).filter((p) => p.id && p.imageUrl);
+        }
+      } catch {
+        // Nächste Quelle probieren
+      }
+    }
+
+    // 2. Versuch: Shop-Startseite auslesen (JSON-LD / eingebetteter Shop-State)
+    if (items.length === 0) {
+      const pageRes = await fetch(`${SPREADSHOP_BASE_URL}/all`, { headers });
+      const html = pageRes.ok
+        ? await pageRes.text()
+        : await (await fetch(SPREADSHOP_BASE_URL, { headers })).text();
+
+      // Suche nach eingebetteten JSON-LD Product-Einträgen
+      const ldMatches = [...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
+      for (const m of ldMatches) {
+        try {
+          const parsed = JSON.parse(m[1].trim());
+          const candidates = Array.isArray(parsed)
+            ? parsed
+            : parsed?.['@graph'] || (parsed?.itemListElement ? parsed.itemListElement.map((x) => x.item || x) : [parsed]);
+          for (const c of candidates) {
+            if (c?.['@type'] === 'Product' || (c?.name && c?.image)) {
+              const img = Array.isArray(c.image) ? c.image[0] : c.image?.url || c.image;
+              const offer = Array.isArray(c.offers) ? c.offers[0] : c.offers;
+              const priceVal = offer?.price ?? offer?.lowPrice ?? null;
+              const url = c.url || offer?.url || SPREADSHOP_BASE_URL;
+              items.push({
+                id: String(c.sku || c.productID || items.length + 1),
+                title: c.name,
+                description: c.description || '',
+                price: formatEuroPrice(priceVal),
+                priceRaw: priceVal ? Number(priceVal) : null,
+                imageUrl: buildProxiedShopImageUrl(img),
+                productUrl: url.startsWith('http') ? url : `${SPREADSHOP_BASE_URL}${url}`,
+              });
+            }
+          }
+        } catch {
+          // Ignoriere fehlerhafte JSON-LD Blöcke
+        }
+      }
+
+      // Fallback: Suche nach Sellables/Artikeln im Initial-State oder HTML-Karten
+      if (items.length === 0) {
+        const stateMatch =
+          html.match(/window\.__INITIAL_STATE__\s*=\s*(\{[\s\S]*?\});\s*<\/script>/) ||
+          html.match(/window\.__PRELOADED_STATE__\s*=\s*(\{[\s\S]*?\});\s*<\/script>/);
+        if (stateMatch?.[1]) {
+          try {
+            const state = JSON.parse(stateMatch[1]);
+            const list =
+              state?.listpage?.items ||
+              state?.products?.items ||
+              state?.sellables ||
+              [];
+            if (Array.isArray(list)) {
+              for (const entry of list) {
+                const id = String(entry.id || entry.sellableId || '');
+                const rawImg = entry.imageUrl || entry.previewImage?.url || entry.image || '';
+                const priceVal = entry.price?.vatIncluded ?? entry.price?.amount ?? entry.price ?? null;
+                if (id && rawImg) {
+                  items.push({
+                    id,
+                    title: entry.title || entry.name || 'CHANCEN DER KI Merch',
+                    description: entry.description || '',
+                    price: formatEuroPrice(priceVal),
+                    priceRaw: priceVal ? Number(priceVal) : null,
+                    imageUrl: buildProxiedShopImageUrl(rawImg),
+                    productUrl: entry.url
+                      ? (entry.url.startsWith('http') ? entry.url : `${SPREADSHOP_BASE_URL}${entry.url}`)
+                      : `${SPREADSHOP_BASE_URL}/-A${id}`,
+                  });
+                }
+              }
+            }
+          } catch {
+            // Fallback auf Regex
+          }
+        }
+      }
+    }
+
+    // Dubletten anhand der ID filtern
+    const seen = new Set();
+    const uniqueItems = [];
+    for (const item of items) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        uniqueItems.push(item);
+      }
+    }
+
+    const result = {
+      shopId: SPREADSHOP_ID,
+      shopUrl: SPREADSHOP_BASE_URL,
+      fetchedAt: new Date().toISOString(),
+      stale: false,
+      count: uniqueItems.length,
+      items: uniqueItems,
+    };
+
+    if (uniqueItems.length > 0) {
+      lastGoodShopCatalog = result;
+      setCached('spreadshop_catalog', result);
+    }
+    return result;
+  } catch (err) {
+    console.error('Spreadshop Abruf-Fehler:', err.message);
+    if (lastGoodShopCatalog) {
+      return { ...lastGoodShopCatalog, stale: true, lastError: err.message };
+    }
+    return {
+      shopId: SPREADSHOP_ID,
+      shopUrl: SPREADSHOP_BASE_URL,
+      fetchedAt: new Date().toISOString(),
+      stale: true,
+      count: 0,
+      items: [],
+      lastError: err.message,
+    };
+  }
+}
+
 app.get('/health/live', async () => {
   return {
     status: 'ok',
@@ -337,6 +546,64 @@ app.get('/api/youtube/shorts', async (request, reply) => {
   } catch (error) {
     request.log.error({ err: error.message }, 'YouTube-Shorts konnten nicht geladen werden');
     return reply.code(503).send({ error: error.message, items: [] });
+  }
+});
+
+// Spreadshop-Endpunkte
+app.get('/api/shop/products', async (request, reply) => {
+  try {
+    const catalog = await fetchSpreadshopCatalog();
+    return catalog;
+  } catch (error) {
+    request.log.error({ err: error.message }, 'Spreadshop-Produkte konnten nicht geladen werden');
+    return reply.code(503).send({
+      shopId: SPREADSHOP_ID,
+      shopUrl: SPREADSHOP_BASE_URL,
+      items: [],
+      error: error.message,
+    });
+  }
+});
+
+// DSGVO-sicherer Bild-Proxy (nur Spreadshirt-Medien-Domains erlaubt)
+app.get('/api/shop/image', async (request, reply) => {
+  const rawUrl = String(request.query?.url || '');
+  if (!rawUrl) {
+    return reply.code(400).send({ error: 'Bild-URL fehlt' });
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return reply.code(400).send({ error: 'Ungültige Bild-URL' });
+  }
+
+  const allowedHosts = new Set([
+    'image.spreadshirtmedia.net',
+    'image.spreadshirtmedia.com',
+  ]);
+
+  if (parsed.protocol !== 'https:' || !allowedHosts.has(parsed.hostname)) {
+    return reply.code(403).send({ error: 'Domain nicht freigegeben' });
+  }
+
+  try {
+    const res = await fetch(parsed.toString(), {
+      headers: { 'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' },
+    });
+    if (!res.ok) {
+      return reply.code(404).send({ error: 'Produktbild nicht gefunden' });
+    }
+    const contentType = res.headers.get('content-type') || 'image/jpeg';
+    const buffer = Buffer.from(await res.arrayBuffer());
+    return reply
+      .header('Content-Type', contentType)
+      .header('Cache-Control', 'public, max-age=86400')
+      .send(buffer);
+  } catch (error) {
+    request.log.warn({ err: error.message }, 'Spreadshop-Bild konnte nicht geladen werden');
+    return reply.code(502).send({ error: 'Bild-Abruf fehlgeschlagen' });
   }
 });
 
