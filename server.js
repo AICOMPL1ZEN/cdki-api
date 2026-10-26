@@ -74,6 +74,15 @@ app.addHook('onRequest', async (request, reply) => {
   }
 });
 
+// Health-Checks für Coolify
+app.get('/health/live', async () => {
+  return { status: 'ok' };
+});
+
+app.get('/api/health', async () => {
+  return { status: 'ok' };
+});
+
 // Einfacher In-Memory-Cache (10 Minuten TTL), um API-Quotas zu schonen
 const memoryCache = new Map();
 const CACHE_TTL_MS = 10 * 60 * 1000;
@@ -285,7 +294,7 @@ function parseSpreadshopAllHtml(html, apiBaseUrl = '') {
   const items = [];
   const seen = new Set();
 
-  // 1) Produktkacheln direkt aus <div class="sprd-product-tile">...</div> lesen
+  // Produktkacheln direkt aus <div class="sprd-product-tile">...</div> lesen
   const tileRegex = /<div class="sprd-product-tile">([\s\S]*?)<\/div>\s*<\/div>\s*<\/li>/g;
   let match;
 
@@ -315,14 +324,12 @@ function parseSpreadshopAllHtml(html, apiBaseUrl = '') {
     const price = priceMatch ? decodeHtmlEntities(priceMatch[1].replace(/<[^>]+>/g, '')) : '';
 
     let rawImageUrl = imgMatch ? decodeHtmlEntities(imgMatch[1]) : '';
-    // Für schnelle Ladezeiten auf 600x600 begrenzen statt 2000x2000
     if (rawImageUrl) {
       rawImageUrl = rawImageUrl
         .replace(/([?&])width=\d+/i, '$1width=600')
         .replace(/([?&])height=\d+/i, '$1height=600');
     }
 
-    // Farb-Punkte aus der Kachel auslesen
     const colors = [];
     const colorRegex = /<button[^>]+title="([^"]+)"[^>]+style="background-color:(#[0-9a-fA-F]{3,6})/gi;
     let cMatch;
@@ -435,7 +442,11 @@ app.get('/api/shop/image', async (request, reply) => {
     return reply.code(400).send({ error: 'Invalid url parameter' });
   }
 
-  const allowedHosts = new Set(['image.spreadshirtmedia.net', 'shop.myspreadshop.de']);
+  const allowedHosts = new Set([
+    'image.spreadshirtmedia.net',
+    'image.spreadshirtmedia.com',
+    'shop.myspreadshop.de',
+  ]);
   if (parsed.protocol !== 'https:' || !allowedHosts.has(parsed.hostname)) {
     return reply.code(403).send({ error: 'Host not allowed' });
   }
@@ -465,7 +476,6 @@ app.get('/api/shop/image', async (request, reply) => {
     return reply.code(502).send({ error: 'Image proxy failed' });
   }
 });
-
 
 app.get('/api/youtube/thumbnail/:id', async (request, reply) => {
   const { id } = request.params;
@@ -514,64 +524,6 @@ app.get('/api/youtube/shorts', async (request, reply) => {
   } catch (error) {
     request.log.error({ err: error.message }, 'YouTube-Shorts konnten nicht geladen werden');
     return reply.code(503).send({ error: error.message, items: [] });
-  }
-});
-
-// Spreadshop-Endpunkte
-app.get('/api/shop/products', async (request, reply) => {
-  try {
-    const catalog = await fetchSpreadshopCatalog();
-    return catalog;
-  } catch (error) {
-    request.log.error({ err: error.message }, 'Spreadshop-Produkte konnten nicht geladen werden');
-    return reply.code(503).send({
-      shopId: SPREADSHOP_ID,
-      shopUrl: SPREADSHOP_BASE_URL,
-      items: [],
-      error: error.message,
-    });
-  }
-});
-
-// DSGVO-sicherer Bild-Proxy (nur Spreadshirt-Medien-Domains erlaubt)
-app.get('/api/shop/image', async (request, reply) => {
-  const rawUrl = String(request.query?.url || '');
-  if (!rawUrl) {
-    return reply.code(400).send({ error: 'Bild-URL fehlt' });
-  }
-
-  let parsed;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return reply.code(400).send({ error: 'Ungültige Bild-URL' });
-  }
-
-  const allowedHosts = new Set([
-    'image.spreadshirtmedia.net',
-    'image.spreadshirtmedia.com',
-  ]);
-
-  if (parsed.protocol !== 'https:' || !allowedHosts.has(parsed.hostname)) {
-    return reply.code(403).send({ error: 'Domain nicht freigegeben' });
-  }
-
-  try {
-    const res = await fetch(parsed.toString(), {
-      headers: { 'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' },
-    });
-    if (!res.ok) {
-      return reply.code(404).send({ error: 'Produktbild nicht gefunden' });
-    }
-    const contentType = res.headers.get('content-type') || 'image/jpeg';
-    const buffer = Buffer.from(await res.arrayBuffer());
-    return reply
-      .header('Content-Type', contentType)
-      .header('Cache-Control', 'public, max-age=86400')
-      .send(buffer);
-  } catch (error) {
-    request.log.warn({ err: error.message }, 'Spreadshop-Bild konnte nicht geladen werden');
-    return reply.code(502).send({ error: 'Bild-Abruf fehlgeschlagen' });
   }
 });
 
@@ -649,8 +601,8 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 try {
   await app.listen({
-    host: process.env.HOST || '127.0.0.1',
-    port: 3001,
+    host: process.env.HOST || '0.0.0.0',
+    port: Number(process.env.PORT || 3001),
   });
 } catch (error) {
   app.log.error(error);
