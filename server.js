@@ -56,6 +56,8 @@ const ALLOWED_ORIGINS = new Set([
   'https://chancen-der-ki.de',
   'http://localhost:5173',
   'http://127.0.0.1:5173',
+  'http://localhost:4174',
+  'http://127.0.0.1:4174',
 ]);
 
 app.addHook('onRequest', async (request, reply) => {
@@ -84,7 +86,7 @@ app.get('/health/ready', async (request, reply) => {
     await pool.query('SELECT 1');
     return { status: 'ok', database: 'up' };
   } catch {
-    return reply.code(503).send({ status: 'degraded', database: 'down' });
+    return reply.code(503).send({ status: 'degraded', database: 'down' };
   }
 });
 
@@ -102,6 +104,170 @@ function getCached(key, customTtlMs = CACHE_TTL_MS) {
 
 function setCached(key, data) {
   memoryCache.set(key, { timestamp: Date.now(), data });
+}
+
+function decodeHtmlEntities(str = '') {
+  return String(str)
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\u00a0/g, ' ')
+    .trim();
+}
+
+// ─── Events & LinkedIn-Events (PostgreSQL) ───────────────────────────────────
+const SEED_EVENTS = [
+  {
+    id: 'ki-weihnachts-barcamp-2026',
+    title: 'KI-Weihnachts-Barcamp 2026',
+    startsAt: '2026-12-11T09:00:00+01:00',
+    endsAt: '2026-12-11T16:00:00+01:00',
+    location: 'Online · LinkedIn Event',
+    mode: 'Online · Kostenlos',
+    tags: ['Barcamp', 'CHANCEN DER KI', 'AI Performance Academy'],
+    url: 'https://www.linkedin.com/events/ki-weihnachts-barcamp20267525292751828152320/',
+    ctaLabel: 'Zur Anmeldung auf LinkedIn',
+    description:
+      'Unser kostenloses Online-Barcamp zum Jahresabschluss – gemeinsam veranstaltet von CHANCEN DER KI und der AI Performance Academy. Bring Deine Themen, Fragen und Praxis-Sessions rund um Künstliche Intelligenz ein und vernetze Dich mit der Community. Alle Details und die kostenlose Anmeldung findest Du direkt im LinkedIn-Event.',
+    status: 'published',
+  },
+  {
+    id: 'kicu-ulm-2026-11-04',
+    title: 'KI im Betrieb – konkret, ehrlich, zum Mitmachen',
+    startsAt: '2026-11-04T17:30:00+01:00',
+    endsAt: '2026-11-04T20:30:00+01:00',
+    location: 'KICU – Künstliche Intelligenz Campus Ulm',
+    mode: 'Vor Ort',
+    tags: ['Fishbowl', 'Netzwerken'],
+    url: 'https://www.chancen-der-ki.de/#events',
+    ctaLabel: 'Ticket sichern',
+    description:
+      'Praxisnahe Einblicke, offene Fishbowl-Diskussion und direktes Netzwerken vor Ort im KICU Ulm.',
+    status: 'published',
+  },
+];
+
+async function ensureEventsTableAndSeed() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS events (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      starts_at TIMESTAMPTZ NOT NULL,
+      ends_at TIMESTAMPTZ,
+      location TEXT NOT NULL DEFAULT 'Online · LinkedIn Event',
+      mode TEXT NOT NULL DEFAULT 'Online · Kostenlos',
+      tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+      url TEXT NOT NULL DEFAULT '',
+      cta_label TEXT NOT NULL DEFAULT 'Zur Anmeldung',
+      description TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'published',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  for (const ev of SEED_EVENTS) {
+    await pool.query(
+      `
+      INSERT INTO events (
+        id, title, starts_at, ends_at, location, mode, tags, url, cta_label, description, status
+      ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)
+      ON CONFLICT (id) DO NOTHING;
+      `,
+      [
+        ev.id,
+        ev.title,
+        ev.startsAt,
+        ev.endsAt,
+        ev.location,
+        ev.mode,
+        JSON.stringify(ev.tags || []),
+        ev.url,
+        ev.ctaLabel,
+        ev.description,
+        ev.status || 'published',
+      ]
+    );
+  }
+}
+
+function mapDbRowToEvent(row) {
+  return {
+    id: row.id,
+    title: row.title,
+    start: row.starts_at ? new Date(row.starts_at).toISOString() : null,
+    end: row.ends_at ? new Date(row.ends_at).toISOString() : null,
+    location: row.location || 'Online · LinkedIn Event',
+    mode: row.mode || 'Online',
+    tags: Array.isArray(row.tags) ? row.tags : [],
+    url: row.url || '',
+    ctaLabel: row.cta_label || 'Zur Anmeldung',
+    cta_label: row.cta_label || 'Zur Anmeldung',
+    description: row.description || '',
+    status: row.status || 'published',
+  };
+}
+
+function slugifyEventId(input = '') {
+  return String(input)
+    .toLowerCase()
+    .replace(/ä/g, 'ae')
+    .replace(/ö/g, 'oe')
+    .replace(/ü/g, 'ue')
+    .replace(/ß/g, 'ss')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80);
+}
+
+async function fetchLinkedInEventMeta(url) {
+  try {
+    const parsed = new URL(url);
+    if (!parsed.hostname.endsWith('linkedin.com')) return {};
+    const res = await fetch(parsed.toString(), {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; CDKI-EventBot/1.0; +https://www.chancen-der-ki.de)',
+        'Accept-Language': 'de-DE,de;q=0.9',
+      },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return {};
+    const html = await res.text();
+    const ogTitle =
+      html.match(/<meta[^>]+property="og:title"[^>]+content="([^"]+)"/i)?.[1] ||
+      html.match(/<title>([^<]+)<\/title>/i)?.[1] ||
+      '';
+    const ogDesc =
+      html.match(/<meta[^>]+property="og:description"[^>]+content="([^"]+)"/i)?.[1] ||
+      html.match(/<meta[^>]+name="description"[^>]+content="([^"]+)"/i)?.[1] ||
+      '';
+    return {
+      title: decodeHtmlEntities(ogTitle.replace(/\s*\|\s*LinkedIn.*$/i, '')),
+      description: decodeHtmlEntities(ogDesc),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function checkAdminAuth(request, reply) {
+  const expectedToken = process.env.ADMIN_API_TOKEN;
+  if (!expectedToken) {
+    reply.code(503).send({
+      error: 'ADMIN_API_TOKEN ist in Coolify noch nicht gesetzt.',
+    });
+    return false;
+  }
+  const authHeader = String(request.headers.authorization || '');
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token || token !== expectedToken) {
+    reply.code(401).send({ error: 'Nicht autorisiert' });
+    return false;
+  }
+  return true;
 }
 
 // Hilfsfunktion: ISO-8601-Dauer (PT1H2M3S) in Sekunden & lesbares Format umwandeln
@@ -282,18 +448,6 @@ let shopCache = {
   items: null,
   fetchedAt: 0,
 };
-
-function decodeHtmlEntities(str = '') {
-  return String(str)
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#x27;/g, "'")
-    .replace(/&#39;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/\u00a0/g, ' ')
-    .trim();
-}
 
 function parseSpreadshopAllHtml(html, apiBaseUrl = '') {
   const items = [];
@@ -568,13 +722,117 @@ app.get('/api/social/bluesky', async (request) => {
   }
 });
 
-// Instagram- und Events-Endpunkte (saubere JSON-Antwort statt HTML-Fallback)
+// Instagram-Endpunkt
 app.get('/api/social/instagram', async () => {
   return { items: [] };
 });
 
-app.get('/api/events', async () => {
-  return { items: [] };
+// Öffentlicher Events-Endpunkt (aus PostgreSQL + Fallback auf SEED_EVENTS)
+app.get('/api/events', async (request) => {
+  try {
+    const result = await pool.query(
+      `
+      SELECT id, title, starts_at, ends_at, location, mode, tags, url, cta_label, description, status
+      FROM events
+      WHERE status = 'published'
+      ORDER BY starts_at ASC;
+      `
+    );
+    return {
+      source: 'postgres',
+      count: result.rows.length,
+      items: result.rows.map(mapDbRowToEvent),
+    };
+  } catch (error) {
+    request.log.warn({ err: error.message }, 'Events aus PostgreSQL nicht abrufbar, nutze Fallback');
+    return {
+      source: 'fallback',
+      count: SEED_EVENTS.length,
+      items: SEED_EVENTS.map((ev) => ({
+        id: ev.id,
+        title: ev.title,
+        start: ev.startsAt,
+        end: ev.endsAt,
+        location: ev.location,
+        mode: ev.mode,
+        tags: ev.tags,
+        url: ev.url,
+        ctaLabel: ev.ctaLabel,
+        cta_label: ev.ctaLabel,
+        description: ev.description,
+      })),
+    };
+  }
+});
+
+// Neues Event oder LinkedIn-Event anlegen / aktualisieren (Upsert)
+app.post('/api/events', async (request, reply) => {
+  if (!checkAdminAuth(request, reply)) return;
+
+  const body = request.body || {};
+  const rawUrl = String(body.url || body.linkedinUrl || '').trim();
+  const isLinkedIn = rawUrl.includes('linkedin.com/events/');
+
+  let meta = {};
+  if (isLinkedIn && (!body.title || !body.description)) {
+    meta = await fetchLinkedInEventMeta(rawUrl);
+  }
+
+  const title = String(body.title || meta.title || '').trim();
+  const startsAt = body.start || body.startsAt;
+  if (!title || !startsAt) {
+    return reply.code(400).send({
+      error: 'Bitte mindestens title und start (ISO-Datum, z. B. 2026-12-11T09:00:00+01:00) angeben.',
+    });
+  }
+
+  const endsAt = body.end || body.endsAt || null;
+  const id = String(body.id || slugifyEventId(`${title}-${String(startsAt).slice(0, 10)}`)).trim();
+  const location = String(
+    body.location || (isLinkedIn ? 'Online · LinkedIn Event' : 'Online / DACH')
+  ).trim();
+  const mode = String(body.mode || (isLinkedIn ? 'Online · Kostenlos' : 'Online')).trim();
+  const tags = Array.isArray(body.tags)
+    ? body.tags
+    : isLinkedIn
+      ? ['LinkedIn Event', 'CHANCEN DER KI']
+      : [];
+  const ctaLabel = String(
+    body.ctaLabel || body.cta_label || (isLinkedIn ? 'Zur Anmeldung auf LinkedIn' : 'Zur Anmeldung')
+  ).trim();
+  const description = String(body.description || meta.description || '').trim();
+  const status = String(body.status || 'published').trim();
+
+  const result = await pool.query(
+    `
+    INSERT INTO events (
+      id, title, starts_at, ends_at, location, mode, tags, url, cta_label, description, status, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, NOW())
+    ON CONFLICT (id) DO UPDATE SET
+      title = EXCLUDED.title,
+      starts_at = EXCLUDED.starts_at,
+      ends_at = EXCLUDED.ends_at,
+      location = EXCLUDED.location,
+      mode = EXCLUDED.mode,
+      tags = EXCLUDED.tags,
+      url = EXCLUDED.url,
+      cta_label = EXCLUDED.cta_label,
+      description = EXCLUDED.description,
+      status = EXCLUDED.status,
+      updated_at = NOW()
+    RETURNING *;
+    `,
+    [id, title, startsAt, endsAt, location, mode, JSON.stringify(tags), rawUrl, ctaLabel, description, status]
+  );
+
+  return { item: mapDbRowToEvent(result.rows[0]) };
+});
+
+app.delete('/api/events/:id', async (request, reply) => {
+  if (!checkAdminAuth(request, reply)) return;
+  const { id } = request.params;
+  await pool.query('DELETE FROM events WHERE id = $1', [id]);
+  return { deleted: id };
 });
 
 let stopping = false;
@@ -602,6 +860,13 @@ async function shutdown(signal) {
 
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+try {
+  await ensureEventsTableAndSeed();
+  app.log.info('PostgreSQL-Tabelle events geprüft und Initialdaten abgeglichen');
+} catch (error) {
+  app.log.warn({ err: error.message }, 'Initialisierung der events-Tabelle beim Start übersprungen');
+}
 
 try {
   await app.listen({
