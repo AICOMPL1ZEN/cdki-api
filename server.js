@@ -86,7 +86,7 @@ app.get('/health/ready', async (request, reply) => {
     await pool.query('SELECT 1');
     return { status: 'ok', database: 'up' };
   } catch {
-    return reply.code(503).send({ status: 'degraded', database: 'down' };
+    return reply.code(503).send({ status: 'degraded', database: 'down' });
   }
 });
 
@@ -174,7 +174,7 @@ async function ensureEventsTableAndSeed() {
       `
       INSERT INTO events (
         id, title, starts_at, ends_at, location, mode, tags, url, cta_label, description, status
-      ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
       ON CONFLICT (id) DO NOTHING;
       `,
       [
