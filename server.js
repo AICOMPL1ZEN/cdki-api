@@ -69,7 +69,10 @@ app.addHook('onRequest', async (request, reply) => {
     reply.header('Access-Control-Allow-Origin', 'https://www.chancen-der-ki.de');
   }
   reply.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  reply.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  reply.header(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, x-admin-token, x-cms-user-email'
+  );
 
   if (request.method === 'OPTIONS') {
     return reply.code(204).send();
@@ -118,6 +121,121 @@ function decodeHtmlEntities(str = '') {
     .trim();
 }
 
+// ─── Rollen & Rechte Definitionen (PaaS-Logik mit Checkboxen) ────────────────
+const ROLE_DEFAULT_PERMISSIONS = {
+  'Super-Admin': {
+    blog_create: true,
+    blog_edit: true,
+    blog_publish: true,
+    blog_delete: true,
+    events_manage: true,
+    users_manage: true,
+  },
+  Admin: {
+    blog_create: true,
+    blog_edit: true,
+    blog_publish: true,
+    blog_delete: true,
+    events_manage: true,
+    users_manage: false,
+  },
+  'Redakteur:in': {
+    blog_create: true,
+    blog_edit: true,
+    blog_publish: true,
+    blog_delete: false,
+    events_manage: false,
+    users_manage: false,
+  },
+  User: {
+    blog_create: true,
+    blog_edit: false,
+    blog_publish: false,
+    blog_delete: false,
+    events_manage: false,
+    users_manage: false,
+  },
+};
+
+const SEED_USERS = [
+  {
+    id: 'boris-thienert',
+    name: 'Jan Boris Thienert',
+    email: 'hello@compl1zen.ai',
+    role: 'Super-Admin',
+    permissions: ROLE_DEFAULT_PERMISSIONS['Super-Admin'],
+    accessCode: '',
+    active: true,
+  },
+  {
+    id: 'redaktion-cdki',
+    name: 'CDKI Redaktionsteam',
+    email: 'redaktion@chancen-der-ki.de',
+    role: 'Redakteur:in',
+    permissions: ROLE_DEFAULT_PERMISSIONS['Redakteur:in'],
+    accessCode: '',
+    active: true,
+  },
+];
+
+// ─── Initiale Blog-Beiträge (PostgreSQL) ────────────────────────────────────
+const SEED_BLOG_POSTS = [
+  {
+    id: 'ki-im-mittelstand-change-management-2026',
+    slug: 'ki-im-mittelstand-change-management-2026',
+    title: 'Warum KI-Projekte selten an der Technik scheitern – sondern am Mitnehmen der Menschen',
+    subtitle: 'Impulse aus unserer Fishbowl-Diskussion und dem DIWODO-Messepodcast',
+    category: 'Responsible AI & Praxis',
+    readingTime: '4 Min. Lesezeit',
+    authorName: 'Jan Boris Thienert',
+    authorRole: 'Gründer CHANCEN DER KI®',
+    publishedAt: '2026-11-05T10:00:00+01:00',
+    featured: true,
+    status: 'published',
+    tags: ['Change Management', 'Mittelstand', 'AI for Good', 'DIWODO'],
+    excerpt:
+      'Viele Unternehmen starten KI-Initiativen mit einer reinen Tool-Auswahl. In der Praxis entscheidet jedoch etwas ganz anderes über den Erfolg: psychologische Sicherheit, echte Beteiligung und klare Leitplanken im Alltag.',
+    content: `Wenn wir in unseren Community-Events und AI Coffee Talks mit Verantwortlichen aus dem deutschsprachigen Mittelstand sprechen, zeigt sich fast immer dasselbe Muster: Die Lizenz für das erste große Sprachmodell ist schnell beschafft – doch nach wenigen Wochen stagniert die Nutzung im Team.
+
+## 1. KI-Kummer ernst nehmen statt weglächeln
+
+Veränderung erzeugt Reibung. Wer im Arbeitsalltag plötzlich hört, dass Prozesse „jetzt mit KI automatisiert“ werden, fragt sich völlig zu Recht: Was bedeutet das für meine eigene Rolle und meine Wertschätzung im Unternehmen? Erst wenn Führungskräfte diesen KI-Kummer offen ansprechen, entsteht der Raum für Neugier.
+
+## 2. Vom Top-Down-Rollout zur echten Beteiligung
+
+Statt fertige Prompt-Vorgaben von oben zu verordnen, funktionieren offene Lernformate wie Barcamps, interne Erfahrungsaustausche und Tandem-Teams deutlich besser. Mitarbeitende wissen selbst am besten, welche repetitiven Aufgaben ihnen im Alltag Zeit rauben.
+
+## 3. Klare Leitplanken geben Sicherheit
+
+Verantwortungsvolle KI (Responsible AI) ist kein Bremsklotz, sondern das Sicherheitsnetz, das mutiges Ausprobieren überhaupt erst möglich macht. Wenn klar geregelt ist, welche Daten in welches System dürfen und wo der Mensch immer die letzte Entscheidung trifft, wächst das Vertrauen im gesamten Team.`,
+  },
+  {
+    id: 'barcamp-kultur-gemeinsam-lernen',
+    slug: 'barcamp-kultur-gemeinsam-lernen',
+    title: '6 Jahre CHANCEN DER KI®: Warum offener Erfahrungsaustausch wichtiger ist als jeder Hype',
+    subtitle: 'Ein Blick hinter die Kulissen der größten deutschsprachigen KI-Community',
+    category: 'Community & Events',
+    readingTime: '3 Min. Lesezeit',
+    authorName: 'CDKI Redaktionsteam',
+    authorRole: 'Community Redaktion',
+    publishedAt: '2026-10-28T09:00:00+01:00',
+    featured: false,
+    status: 'published',
+    tags: ['Community', 'Barcamp', 'AI Coffee Talk', 'Netzwerk'],
+    excerpt:
+      'Mit über 26.000 Mitgliedern zeigt unsere Community jeden Tag, wie wertvoll der ehrliche Austausch auf Augenhöhe ist – jenseits von Marketing-Folien und leeren Versprechungen.',
+    content: `Seit unserer Gründung im Oktober 2020 verfolgen wir bei CHANCEN DER KI® ein klares Ziel: Künstliche Intelligenz verständlich, nahbar und verantwortungsvoll in die Praxis zu bringen.
+
+## Was unsere Formate besonders macht
+
+Ob beim wöchentlichen Blick auf neue Entwicklungen, in unseren AI Coffee Talks auf YouTube oder vor Ort bei regionalen Meetups und Barcamps: Bei uns stehen echte Praxiserfahrungen im Mittelpunkt. Was hat im Betrieb wirklich funktioniert? Wo lagen die Stolpersteine?
+
+## Mach mit und bring Deine Perspektive ein
+
+Unser neuer Community-Blog öffnet genau diesen Raum auch für längere Fachbeiträge, Rückblicke und Gastimpulse aus der Community. Wenn Du ein Thema teilen möchtest, sprich uns jederzeit über unsere LinkedIn-Gruppe oder bei einem unserer nächsten Events an!`,
+  },
+];
+
 // ─── Events & LinkedIn-Events (PostgreSQL) ───────────────────────────────────
 const SEED_EVENTS = [
   {
@@ -150,7 +268,8 @@ const SEED_EVENTS = [
   },
 ];
 
-async function ensureEventsTableAndSeed() {
+async function ensureDatabaseTablesAndSeed() {
+  // 1. Events-Tabelle
   await pool.query(`
     CREATE TABLE IF NOT EXISTS events (
       id TEXT PRIMARY KEY,
@@ -192,6 +311,93 @@ async function ensureEventsTableAndSeed() {
       ]
     );
   }
+
+  // 2. CMS-Rollen & Nutzer-Tabelle
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS cms_users (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      role TEXT NOT NULL DEFAULT 'Redakteur:in',
+      permissions JSONB NOT NULL DEFAULT '{}'::jsonb,
+      access_code TEXT NOT NULL DEFAULT '',
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  for (const u of SEED_USERS) {
+    await pool.query(
+      `
+      INSERT INTO cms_users (id, name, email, role, permissions, access_code, active)
+      VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)
+      ON CONFLICT (id) DO NOTHING;
+      `,
+      [
+        u.id,
+        u.name,
+        u.email.toLowerCase(),
+        u.role,
+        JSON.stringify(u.permissions || ROLE_DEFAULT_PERMISSIONS[u.role] || {}),
+        u.accessCode || '',
+        u.active !== false,
+      ]
+    );
+  }
+
+  // 3. Blog-Posts-Tabelle
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS blog_posts (
+      id TEXT PRIMARY KEY,
+      slug TEXT UNIQUE NOT NULL,
+      title TEXT NOT NULL,
+      subtitle TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'KI-Praxis',
+      reading_time TEXT NOT NULL DEFAULT '3 Min. Lesezeit',
+      author_name TEXT NOT NULL DEFAULT 'CHANCEN DER KI® Redaktion',
+      author_role TEXT NOT NULL DEFAULT 'Redaktion',
+      published_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      featured BOOLEAN NOT NULL DEFAULT FALSE,
+      status TEXT NOT NULL DEFAULT 'published',
+      tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+      excerpt TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL DEFAULT '',
+      cover_image TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  for (const post of SEED_BLOG_POSTS) {
+    await pool.query(
+      `
+      INSERT INTO blog_posts (
+        id, slug, title, subtitle, category, reading_time,
+        author_name, author_role, published_at, featured, status,
+        tags, excerpt, content, cover_image
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15)
+      ON CONFLICT (id) DO NOTHING;
+      `,
+      [
+        post.id,
+        post.slug,
+        post.title,
+        post.subtitle || '',
+        post.category || 'KI-Praxis',
+        post.readingTime || '3 Min. Lesezeit',
+        post.authorName || 'Jan Boris Thienert',
+        post.authorRole || 'CHANCEN DER KI®',
+        post.publishedAt,
+        Boolean(post.featured),
+        post.status || 'published',
+        JSON.stringify(post.tags || []),
+        post.excerpt || '',
+        post.content || '',
+        post.coverImage || '',
+      ]
+    );
+  }
 }
 
 function mapDbRowToEvent(row) {
@@ -211,7 +417,41 @@ function mapDbRowToEvent(row) {
   };
 }
 
-function slugifyEventId(input = '') {
+function mapDbRowToBlogPost(row) {
+  return {
+    id: row.id,
+    slug: row.slug || row.id,
+    title: row.title,
+    subtitle: row.subtitle || '',
+    category: row.category || 'KI-Praxis',
+    readingTime: row.reading_time || '3 Min. Lesezeit',
+    authorName: row.author_name || 'Jan Boris Thienert',
+    authorRole: row.author_role || 'CHANCEN DER KI®',
+    publishedAt: row.published_at ? new Date(row.published_at).toISOString() : new Date().toISOString(),
+    featured: Boolean(row.featured),
+    status: row.status || 'published',
+    tags: Array.isArray(row.tags) ? row.tags : [],
+    excerpt: row.excerpt || '',
+    content: row.content || '',
+    coverImage: row.cover_image || '',
+  };
+}
+
+function mapDbRowToCmsUser(row) {
+  const defaultPerms = ROLE_DEFAULT_PERMISSIONS[row.role] || ROLE_DEFAULT_PERMISSIONS['Redakteur:in'];
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    role: row.role,
+    permissions: { ...defaultPerms, ...(row.permissions || {}) },
+    hasAccessCode: Boolean(row.access_code && String(row.access_code).trim().length > 0),
+    active: Boolean(row.active),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null,
+  };
+}
+
+function slugifyId(input = '') {
   return String(input)
     .toLowerCase()
     .replace(/ä/g, 'ae')
@@ -253,21 +493,87 @@ async function fetchLinkedInEventMeta(url) {
   }
 }
 
-function checkAdminAuth(request, reply) {
+function extractRequestToken(request) {
+  const headerToken = String(request.headers['x-admin-token'] || '').trim();
+  if (headerToken) return headerToken;
+  const authHeader = String(request.headers.authorization || '');
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
+// Authentifiziert entweder über Master-Token (ADMIN_API_TOKEN) oder über
+// einen angelegten CMS-User (E-Mail + persönlicher Zugangscode bzw. Master-Token)
+async function resolveAuthActor(request, reply, requiredPermission = null) {
   const expectedToken = process.env.ADMIN_API_TOKEN;
   if (!expectedToken) {
     reply.code(503).send({
       error: 'ADMIN_API_TOKEN ist in Coolify noch nicht gesetzt.',
     });
-    return false;
+    return null;
   }
-  const authHeader = String(request.headers.authorization || '');
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  if (!token || token !== expectedToken) {
-    reply.code(401).send({ error: 'Nicht autorisiert' });
-    return false;
+
+  const token = extractRequestToken(request);
+  const userEmail = String(request.headers['x-cms-user-email'] || '').trim().toLowerCase();
+
+  if (!token) {
+    reply.code(401).send({ error: 'Bitte Admin-Token oder Zugangscode eingeben.' });
+    return null;
   }
-  return true;
+
+  let actor = null;
+
+  // Fall 1: Spezifische Nutzer-E-Mail wurde mitgeschickt
+  if (userEmail) {
+    try {
+      const res = await pool.query(
+        'SELECT * FROM cms_users WHERE LOWER(email) = $1 AND active = TRUE LIMIT 1',
+        [userEmail]
+      );
+      const userRow = res.rows[0];
+      if (userRow) {
+        const personalCode = String(userRow.access_code || '').trim();
+        const validMaster = token === expectedToken;
+        const validPersonal = personalCode.length >= 4 && token === personalCode;
+        if (validMaster || validPersonal) {
+          actor = mapDbRowToCmsUser(userRow);
+        }
+      }
+    } catch {
+      // Fallback auf Master-Token
+    }
+  }
+
+  // Fall 2: Master-Token ohne spezifische E-Mail -> Super-Admin
+  if (!actor && token === expectedToken) {
+    actor = {
+      id: 'super-admin',
+      name: 'Jan Boris Thienert (Super-Admin)',
+      email: 'hello@compl1zen.ai',
+      role: 'Super-Admin',
+      permissions: ROLE_DEFAULT_PERMISSIONS['Super-Admin'],
+      active: true,
+    };
+  }
+
+  if (!actor) {
+    reply.code(401).send({ error: 'Zugangscode oder Admin-Token ungültig.' });
+    return null;
+  }
+
+  if (
+    requiredPermission &&
+    actor.role !== 'Super-Admin' &&
+    !actor.permissions?.[requiredPermission]
+  ) {
+    reply.code(403).send({
+      error: `Deine Rolle (${actor.role}) hat keine Berechtigung für: ${requiredPermission}`,
+    });
+    return null;
+  }
+
+  return actor;
 }
 
 // Hilfsfunktion: ISO-8601-Dauer (PT1H2M3S) in Sekunden & lesbares Format umwandeln
@@ -531,7 +837,7 @@ async function fetchSpreadshopProducts(apiBaseUrl) {
   const res = await fetch(SPREADSHOP_ALL_URL, {
     headers: {
       'User-Agent': 'Mozilla/5.0 (compatible; CDKI-ShopPreview/1.0; +https://www.chancen-der-ki.de)',
-      'Accept': 'text/html,application/xhtml+xml',
+      Accept: 'text/html,application/xhtml+xml',
       'Accept-Language': 'de-DE,de;q=0.9',
     },
     signal: AbortSignal.timeout(10000),
@@ -613,7 +919,7 @@ app.get('/api/shop/image', async (request, reply) => {
     const upstream = await fetch(parsed.toString(), {
       headers: {
         'User-Agent': 'Mozilla/5.0 (compatible; CDKI-ShopImageProxy/1.0)',
-        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
       },
       signal: AbortSignal.timeout(10000),
     });
@@ -727,7 +1033,7 @@ app.get('/api/social/instagram', async () => {
   return { items: [] };
 });
 
-// Öffentlicher Events-Endpunkt (aus PostgreSQL + Fallback auf SEED_EVENTS)
+// ─── Öffentliche & Admin Events-Endpunkte ────────────────────────────────────
 app.get('/api/events', async (request) => {
   try {
     const result = await pool.query(
@@ -760,14 +1066,57 @@ app.get('/api/events', async (request) => {
         ctaLabel: ev.ctaLabel,
         cta_label: ev.ctaLabel,
         description: ev.description,
+        status: ev.status || 'published',
       })),
     };
   }
 });
 
+// Admin-Liste aller Events (auch Entwürfe) für EventAdminModal
+app.get('/api/admin/events', async (request, reply) => {
+  const actor = await resolveAuthActor(request, reply, 'events_manage');
+  if (!actor) return;
+
+  const result = await pool.query(
+    `
+    SELECT id, title, starts_at, ends_at, location, mode, tags, url, cta_label, description, status
+    FROM events
+    ORDER BY starts_at ASC;
+    `
+  );
+  return {
+    source: 'postgres',
+    actor,
+    count: result.rows.length,
+    items: result.rows.map(mapDbRowToEvent),
+  };
+});
+
+// LinkedIn-Vorschau für EventAdminModal
+app.post('/api/events/import-linkedin', async (request, reply) => {
+  const actor = await resolveAuthActor(request, reply, 'events_manage');
+  if (!actor) return;
+
+  const url = String(request.body?.url || '').trim();
+  if (!url) {
+    return reply.code(400).send({ error: 'Bitte eine LinkedIn-Event-URL angeben.' });
+  }
+  const meta = await fetchLinkedInEventMeta(url);
+  return {
+    url,
+    title: meta.title || '',
+    description: meta.description || '',
+    location: 'Online · LinkedIn Event',
+    mode: 'Online · Kostenlos',
+    ctaLabel: 'Zur Anmeldung auf LinkedIn',
+    tags: ['LinkedIn Event', 'CHANCEN DER KI'],
+  };
+});
+
 // Neues Event oder LinkedIn-Event anlegen / aktualisieren (Upsert)
 app.post('/api/events', async (request, reply) => {
-  if (!checkAdminAuth(request, reply)) return;
+  const actor = await resolveAuthActor(request, reply, 'events_manage');
+  if (!actor) return;
 
   const body = request.body || {};
   const rawUrl = String(body.url || body.linkedinUrl || '').trim();
@@ -782,12 +1131,12 @@ app.post('/api/events', async (request, reply) => {
   const startsAt = body.start || body.startsAt;
   if (!title || !startsAt) {
     return reply.code(400).send({
-      error: 'Bitte mindestens title und start (ISO-Datum, z. B. 2026-12-11T09:00:00+01:00) angeben.',
+      error: 'Bitte mindestens Titel und Startdatum angeben.',
     });
   }
 
   const endsAt = body.end || body.endsAt || null;
-  const id = String(body.id || slugifyEventId(`${title}-${String(startsAt).slice(0, 10)}`)).trim();
+  const id = String(body.id || slugifyId(`${title}-${String(startsAt).slice(0, 10)}`)).trim();
   const location = String(
     body.location || (isLinkedIn ? 'Online · LinkedIn Event' : 'Online / DACH')
   ).trim();
@@ -829,9 +1178,244 @@ app.post('/api/events', async (request, reply) => {
 });
 
 app.delete('/api/events/:id', async (request, reply) => {
-  if (!checkAdminAuth(request, reply)) return;
+  const actor = await resolveAuthActor(request, reply, 'events_manage');
+  if (!actor) return;
   const { id } = request.params;
   await pool.query('DELETE FROM events WHERE id = $1', [id]);
+  return { deleted: id };
+});
+
+// ─── Blog-Endpunkte (Öffentlich & Redaktions-CMS) ────────────────────────────
+app.get('/api/blog', async (request) => {
+  try {
+    const result = await pool.query(
+      `
+      SELECT *
+      FROM blog_posts
+      WHERE status = 'published'
+      ORDER BY featured DESC, published_at DESC;
+      `
+    );
+    return {
+      source: 'postgres',
+      count: result.rows.length,
+      items: result.rows.map(mapDbRowToBlogPost),
+    };
+  } catch (error) {
+    request.log.warn({ err: error.message }, 'Blog aus PostgreSQL nicht abrufbar, nutze Fallback');
+    return {
+      source: 'fallback',
+      count: SEED_BLOG_POSTS.length,
+      items: SEED_BLOG_POSTS,
+    };
+  }
+});
+
+app.get('/api/admin/blog', async (request, reply) => {
+  const actor = await resolveAuthActor(request, reply);
+  if (!actor) return;
+
+  const result = await pool.query(
+    `
+    SELECT *
+    FROM blog_posts
+    ORDER BY published_at DESC, updated_at DESC;
+    `
+  );
+  return {
+    source: 'postgres',
+    actor,
+    count: result.rows.length,
+    items: result.rows.map(mapDbRowToBlogPost),
+  };
+});
+
+app.post('/api/blog', async (request, reply) => {
+  const body = request.body || {};
+  const isPublishing = (body.status || 'published') === 'published';
+  const requiredPerm = body.id ? 'blog_edit' : 'blog_create';
+
+  const actor = await resolveAuthActor(request, reply, requiredPerm);
+  if (!actor) return;
+
+  if (isPublishing && actor.role !== 'Super-Admin' && !actor.permissions?.blog_publish) {
+    return reply.code(403).send({
+      error: 'Deine Rolle kann Beiträge als Entwurf speichern, aber noch nicht direkt veröffentlichen.',
+    });
+  }
+
+  const title = String(body.title || '').trim();
+  if (!title) {
+    return reply.code(400).send({ error: 'Bitte einen Titel für den Blog-Beitrag eingeben.' });
+  }
+
+  const id = String(body.id || slugifyId(title) || `post-${Date.now()}`).trim();
+  const slug = String(body.slug || id).trim();
+  const subtitle = String(body.subtitle || '').trim();
+  const category = String(body.category || 'KI-Praxis').trim();
+  const content = String(body.content || '').trim();
+  const wordCount = content.split(/\s+/).filter(Boolean).length;
+  const readingTime = String(
+    body.readingTime || `${Math.max(1, Math.round(wordCount / 180))} Min. Lesezeit`
+  ).trim();
+  const authorName = String(body.authorName || actor.name || 'Jan Boris Thienert').trim();
+  const authorRole = String(body.authorRole || actor.role || 'CHANCEN DER KI®').trim();
+  const publishedAt = body.publishedAt || new Date().toISOString();
+  const featured = Boolean(body.featured);
+  const status = String(body.status || 'published').trim();
+  const tags = Array.isArray(body.tags)
+    ? body.tags
+    : String(body.tags || '')
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
+  const excerpt = String(
+    body.excerpt || content.replace(/#+\s*/g, '').slice(0, 220).trim()
+  ).trim();
+  const coverImage = String(body.coverImage || '').trim();
+
+  const result = await pool.query(
+    `
+    INSERT INTO blog_posts (
+      id, slug, title, subtitle, category, reading_time,
+      author_name, author_role, published_at, featured, status,
+      tags, excerpt, content, cover_image, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, NOW())
+    ON CONFLICT (id) DO UPDATE SET
+      slug = EXCLUDED.slug,
+      title = EXCLUDED.title,
+      subtitle = EXCLUDED.subtitle,
+      category = EXCLUDED.category,
+      reading_time = EXCLUDED.reading_time,
+      author_name = EXCLUDED.author_name,
+      author_role = EXCLUDED.author_role,
+      published_at = EXCLUDED.published_at,
+      featured = EXCLUDED.featured,
+      status = EXCLUDED.status,
+      tags = EXCLUDED.tags,
+      excerpt = EXCLUDED.excerpt,
+      content = EXCLUDED.content,
+      cover_image = EXCLUDED.cover_image,
+      updated_at = NOW()
+    RETURNING *;
+    `,
+    [
+      id,
+      slug,
+      title,
+      subtitle,
+      category,
+      readingTime,
+      authorName,
+      authorRole,
+      publishedAt,
+      featured,
+      status,
+      JSON.stringify(tags),
+      excerpt,
+      content,
+      coverImage,
+    ]
+  );
+
+  return { item: mapDbRowToBlogPost(result.rows[0]), actor };
+});
+
+app.delete('/api/blog/:id', async (request, reply) => {
+  const actor = await resolveAuthActor(request, reply, 'blog_delete');
+  if (!actor) return;
+  const { id } = request.params;
+  await pool.query('DELETE FROM blog_posts WHERE id = $1', [id]);
+  return { deleted: id };
+});
+
+// ─── Rollen- & Rechteverwaltung (Super-Admin, Admin, Redakteur:in, User) ─────
+app.get('/api/admin/me', async (request, reply) => {
+  const actor = await resolveAuthActor(request, reply);
+  if (!actor) return;
+  return { actor, roleDefaults: ROLE_DEFAULT_PERMISSIONS };
+});
+
+app.get('/api/admin/users', async (request, reply) => {
+  const actor = await resolveAuthActor(request, reply);
+  if (!actor) return;
+
+  const result = await pool.query('SELECT * FROM cms_users ORDER BY created_at ASC');
+  return {
+    actor,
+    roleDefaults: ROLE_DEFAULT_PERMISSIONS,
+    items: result.rows.map(mapDbRowToCmsUser),
+  };
+});
+
+app.post('/api/admin/users', async (request, reply) => {
+  const actor = await resolveAuthActor(request, reply, 'users_manage');
+  if (!actor) return;
+
+  const body = request.body || {};
+  const name = String(body.name || '').trim();
+  const email = String(body.email || '').trim().toLowerCase();
+  if (!name || !email) {
+    return reply.code(400).send({ error: 'Bitte Name und E-Mail-Adresse angeben.' });
+  }
+
+  const role = ROLE_DEFAULT_PERMISSIONS[body.role] ? body.role : 'Redakteur:in';
+  const id = String(body.id || slugifyId(name) || `user-${Date.now()}`).trim();
+  const permissions = {
+    ...ROLE_DEFAULT_PERMISSIONS[role],
+    ...(body.permissions || {}),
+  };
+  const active = body.active !== false;
+  const accessCode =
+    typeof body.accessCode === 'string' ? body.accessCode.trim() : undefined;
+
+  let result;
+  if (accessCode !== undefined && accessCode.length > 0) {
+    result = await pool.query(
+      `
+      INSERT INTO cms_users (id, name, email, role, permissions, access_code, active, updated_at)
+      VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, NOW())
+      ON CONFLICT (id) DO UPDATE SET
+        name = EXCLUDED.name,
+        email = EXCLUDED.email,
+        role = EXCLUDED.role,
+        permissions = EXCLUDED.permissions,
+        access_code = EXCLUDED.access_code,
+        active = EXCLUDED.active,
+        updated_at = NOW()
+      RETURNING *;
+      `,
+      [id, name, email, role, JSON.stringify(permissions), accessCode, active]
+    );
+  } else {
+    result = await pool.query(
+      `
+      INSERT INTO cms_users (id, name, email, role, permissions, active, updated_at)
+      VALUES ($1, $2, $3, $4, $5::jsonb, $6, NOW())
+      ON CONFLICT (id) DO UPDATE SET
+        name = EXCLUDED.name,
+        email = EXCLUDED.email,
+        role = EXCLUDED.role,
+        permissions = EXCLUDED.permissions,
+        active = EXCLUDED.active,
+        updated_at = NOW()
+      RETURNING *;
+      `,
+      [id, name, email, role, JSON.stringify(permissions), active]
+    );
+  }
+
+  return { item: mapDbRowToCmsUser(result.rows[0]) };
+});
+
+app.delete('/api/admin/users/:id', async (request, reply) => {
+  const actor = await resolveAuthActor(request, reply, 'users_manage');
+  if (!actor) return;
+  const { id } = request.params;
+  if (id === 'boris-thienert') {
+    return reply.code(400).send({ error: 'Der Haupt-Super-Admin kann nicht gelöscht werden.' });
+  }
+  await pool.query('DELETE FROM cms_users WHERE id = $1', [id]);
   return { deleted: id };
 });
 
@@ -862,10 +1446,10 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 try {
-  await ensureEventsTableAndSeed();
-  app.log.info('PostgreSQL-Tabelle events geprüft und Initialdaten abgeglichen');
+  await ensureDatabaseTablesAndSeed();
+  app.log.info('PostgreSQL-Tabellen (events, cms_users, blog_posts) geprüft und Initialdaten abgeglichen');
 } catch (error) {
-  app.log.warn({ err: error.message }, 'Initialisierung der events-Tabelle beim Start übersprungen');
+  app.log.warn({ err: error.message }, 'Initialisierung der PostgreSQL-Tabellen beim Start übersprungen');
 }
 
 try {
