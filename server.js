@@ -1446,16 +1446,9 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 try {
-  await ensureDatabaseTablesAndSeed();
-  app.log.info('PostgreSQL-Tabellen (events, cms_users, blog_posts) geprüft und Initialdaten abgeglichen');
-} catch (error) {
-  app.log.warn({ err: error.message }, 'Initialisierung der PostgreSQL-Tabellen beim Start übersprungen');
-}
-
-try {
   await app.listen({
-    host: process.env.HOST || '127.0.0.1',
-    port: 3001,
+    host: process.env.HOST || '0.0.0.0',
+    port: Number(process.env.PORT || 3001),
   });
 } catch (error) {
   app.log.error(error);
